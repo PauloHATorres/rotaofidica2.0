@@ -8,14 +8,14 @@ Crie um notebook Python privado com Internet habilitada e Accelerator=None (CPU)
 
 ```python
 !git clone https://github.com/PauloHATorres/rotaofidica2.0.git /kaggle/working/rotaofidica2-code
-!python /kaggle/working/rotaofidica2-code/scripts/coleta_automatica.py
+!python -u /kaggle/working/rotaofidica2-code/scripts/coleta_automatica.py
 ```
 
 Se a pasta já existir, atualize antes de executar:
 
 ```python
 !git -C /kaggle/working/rotaofidica2-code pull --ff-only
-!python /kaggle/working/rotaofidica2-code/scripts/coleta_automatica.py
+!python -u /kaggle/working/rotaofidica2-code/scripts/coleta_automatica.py
 ```
 
 Alternativa: importar `notebooks/rota_ofidica_2_coleta_automatica.ipynb` pelo menu File > Import Notebook.
@@ -31,7 +31,7 @@ Use Save Version > Save & Run All para executar em segundo plano. Salve os outpu
 
 ## Estado
 
-Versão preliminar 0.2, até 600 candidatas de desenvolvimento, sujeitas à disponibilidade. Testes locais simulados passaram; execução real no Kaggle ainda não foi confirmada. Não há curadoria semântica por modelo nesta versão. Não usa dados para diagnóstico clínico. O código preserva o bloqueio por IDs do holdout histórico; sem imagens históricas não há garantia de ausência de cópias visuais. Coleta em escala deve migrar para exportações oficiais; API usada para rodada limitada.
+Versão preliminar 0.2.1 (paginação adaptativa, correção do erro de resposta acima do limite observado em 19/12/2026), até 600 candidatas de desenvolvimento, sujeitas à disponibilidade. Testes locais simulados passaram; execução real no Kaggle ainda não foi confirmada. Não há curadoria semântica por modelo nesta versão. Não usa dados para diagnóstico clínico. O código preserva o bloqueio por IDs do holdout histórico; sem imagens históricas não há garantia de ausência de cópias visuais. Coleta em escala deve migrar para exportações oficiais; API usada para rodada limitada.
 
 A versão 0.1 em archive é histórica e não deve ser usada para a coleta atual.
 
