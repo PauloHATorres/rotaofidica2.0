@@ -10,7 +10,8 @@ OUT = Path('/kaggle/working/rota_ofidica_2')
 OUT.mkdir(parents=True, exist_ok=True)
 # Rodada inicial; não aumentar para descarga em massa pela API.
 TARGETS = {'B':100,'C':100,'E':100,'L':100,'O':100,'N':100}
-PAGES_PER_TAXON = 2
+OBS_PER_TAXON = 400
+API_PAGE_SIZES = (40, 20, 10, 5)
 MAX_CANDIDATES = 1800
 MAX_ATTEMPTS = 1500
 SEED = 42
@@ -30,8 +31,11 @@ BLOCK_OBS = {o for o,p in BLOCK_PAIRS}; BLOCK_PHOTOS = {p for o,p in BLOCK_PAIRS
 assert len(BLOCK_OBS)==len(BLOCK_PHOTOS)==468
 print('Bloqueio histórico carregado:', len(BLOCK_OBS), 'observações /', len(BLOCK_PHOTOS), 'fotos')
 
-HEADERS={'User-Agent':'RotaOfidica2-AcademicPilot/0.2'}
+HEADERS={'User-Agent':'RotaOfidica2-AcademicPilot/0.2.1'}
 last_req=0.
+class ResponseTooLarge(ValueError):
+    pass
+
 def fetch(url,max_size=25_000_000):
     global last_req
     if urllib.parse.urlsplit(url).scheme!='https': raise ValueError('HTTPS obrigatório')
@@ -42,7 +46,7 @@ def fetch(url,max_size=25_000_000):
             req=urllib.request.Request(url,headers=HEADERS)
             with urllib.request.urlopen(req,timeout=45) as resp:
                 data=resp.read(max_size+1)
-                if len(data)>max_size: raise ValueError('resposta acima do limite')
+                if len(data)>max_size: raise ResponseTooLarge(f'resposta acima do limite de {max_size} bytes')
                 return data
         except urllib.error.HTTPError as e:
             if e.code not in {429,500,502,503,504} or attempt==3: raise
@@ -53,7 +57,7 @@ def fetch(url,max_size=25_000_000):
             time.sleep(2**(attempt+1))
 
 def api(path,params):
-    return json.loads(fetch(API+path+'?'+urllib.parse.urlencode(params)))
+    return json.loads(fetch(API+path+'?'+urllib.parse.urlencode(params), max_size=64_000_000))
 def brazil():
     places=api('/places/autocomplete',{'q':'Brazil','per_page':20})['results']
     exact=[p for p in places if str(p.get('admin_level'))=='0' and p.get('name','').casefold() in {'brazil','brasil'}]
@@ -144,17 +148,33 @@ def collect_candidates(place):
     queries=[]
     for label,taxa in TAXA.items():
         for taxon in taxa:
-            for page in range(1,PAGES_PER_TAXON+1):
-                params={'taxon_name':taxon,'place_id':place,'quality_grade':'research','photo_license':'cc0,cc-by',
-                        'rank':'species','per_page':200,'page':page,'order_by':'id','order':'desc'}
-                queries.append({'class':label,'query':params})
-                result=api('/observations',params)
-                print(label,taxon,'página',page,'—',len(result['results']),'registros')
-                for obs in result['results']:
-                    oid=str(obs['id'])
-                    if oid not in BLOCK_OBS and obs.get('quality_grade')=='research' and label_ok(label,obs.get('taxon') or {}):
-                        groups[label][oid]=obs
-                if len(result['results'])<200: break
+            # Reduce page size and restart this taxon if a response is too large.
+            for page_size in API_PAGE_SIZES:
+                try:
+                    for page in range(1,(OBS_PER_TAXON+page_size-1)//page_size+1):
+                        params={'taxon_name':taxon,'place_id':place,'quality_grade':'research','photo_license':'cc0,cc-by',
+                                'rank':'species','per_page':page_size,'page':page,'order_by':'id','order':'desc'}
+                        query={'class':label,'query':params}
+                        queries.append(query)
+                        print(label,taxon,'consultando página',page,'com até',page_size,'registros',flush=True)
+                        try:
+                            result=api('/observations',params)
+                        except ResponseTooLarge:
+                            query['status']='response_too_large'
+                            raise
+                        query['status']='ok'
+                        print(label,taxon,'página',page,'—',len(result['results']),'registros',flush=True)
+                        for obs in result['results']:
+                            oid=str(obs['id'])
+                            if oid not in BLOCK_OBS and obs.get('quality_grade')=='research' and label_ok(label,obs.get('taxon') or {}):
+                                groups[label][oid]=obs
+                        if len(result['results'])<page_size: break
+                    break
+                except ResponseTooLarge as exc:
+                    if page_size==API_PAGE_SIZES[-1]:
+                        raise RuntimeError(f'{taxon}: resposta ainda grande com {page_size} registros') from exc
+                    print('Resposta grande; reduzindo paginação e retomando o táxon.',flush=True)
+                    continue
     (OUT/'consultas.json').write_text(json.dumps(queries,indent=2),encoding='utf8')
     # Shuffle determinístico do universo consultado; não é amostragem nacional representativa.
     result={}
@@ -167,7 +187,7 @@ def collect_candidates(place):
                     'observed_on':o.get('observed_on'),'user':{'login':(o.get('user') or {}).get('login')},
                     'photos':[{k:p.get(k) for k in ['id','url','license_code','attribution']} for p in o.get('photos',[])]}
                    for o in items] for label,items in result.items()}
-    tmp=OUT/'candidatos_api.tmp';tmp.write_text(json.dumps(result,ensure_ascii=False),encoding='utf8');tmp.replace(OUT/'candidatos_api.json')
+    tmp=OUT/'candidatos_api_v021.tmp';tmp.write_text(json.dumps(result,ensure_ascii=False),encoding='utf8');tmp.replace(OUT/'candidatos_api_v021.json')
     return result
 
 def run(groups):
@@ -242,7 +262,7 @@ def run(groups):
                 break # uma foto por observação, inclusive suspeitas
     print('Tentativas nesta execução:',attempts)
 
-cache=OUT/'candidatos_api.json'
+cache=OUT/'candidatos_api_v021.json'
 try:
     if cache.exists(): groups=json.loads(cache.read_text(encoding='utf8'))
     else:
