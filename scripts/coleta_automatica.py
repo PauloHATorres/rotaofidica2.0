@@ -6,7 +6,7 @@ import csv, json, hashlib, io, random, sqlite3, time, shutil, urllib.request, ur
 from datetime import datetime, timezone
 from PIL import Image, ImageOps, ImageFilter, ImageStat
 
-OUT = Path('/kaggle/working/rota_ofidica_2')
+OUT = Path('/kaggle/working/rota_ofidica_2_v030')
 OUT.mkdir(parents=True, exist_ok=True)
 # Rodada inicial; não aumentar para descarga em massa pela API.
 TARGETS = {'B':100,'C':100,'E':100,'L':100,'O':100,'N':100}
@@ -31,7 +31,7 @@ BLOCK_OBS = {o for o,p in BLOCK_PAIRS}; BLOCK_PHOTOS = {p for o,p in BLOCK_PAIRS
 assert len(BLOCK_OBS)==len(BLOCK_PHOTOS)==468
 print('Bloqueio histórico carregado:', len(BLOCK_OBS), 'observações /', len(BLOCK_PHOTOS), 'fotos')
 
-HEADERS={'User-Agent':'RotaOfidica2-AcademicPilot/0.2.1'}
+HEADERS={'User-Agent':'RotaOfidica2-AcademicPilot/0.3.0'}
 last_req=0.
 class ResponseTooLarge(ValueError):
     pass
@@ -80,7 +80,7 @@ def write_csv(path,rows,columns):
     with tmp.open('w',newline='',encoding='utf-8') as f:
         w=csv.DictWriter(f,fieldnames=columns,extrasaction='ignore');w.writeheader();w.writerows(rows)
     tmp.replace(path)
-FIELDS=['sample_id','file','source','observation_id','photo_id','taxon_id','scientific_name','class','model1','model2','observer','date_observed','country','license','attribution','photo_url','observation_url','download_date','width','height','original_sha256','sha256','dhash','edge_score','status','review_reason','split']
+FIELDS=['sample_id','file','source','observation_id','photo_id','taxon_id','ancestor_ids','query_taxon_id','scientific_name','class','model1','model2','observer','date_observed','country','license','attribution','photo_url','observation_url','download_date','width','height','original_sha256','sha256','dhash','edge_score','status','review_reason','split']
 def export():
     rows=saved()
     write_csv(OUT/'manifesto.csv',rows,FIELDS)
@@ -137,22 +137,75 @@ def photo_url(p):
     if ext not in {'jpg','jpeg','png','webp','gif'}: return None
     return f'{S3}/photos/{p["id"]}/large.{ext}'
 
+SERPENTES_ID = 85553  # iNaturalist: suborder Serpentes
+ANIMALIA_ID = 1
+RANKS = {'Serpentes':'suborder','Teiidae':'family','Anguidae':'family','Amphisbaenidae':'family',
+         'Gymnophiona':'order','Anura':'order','Anguilliformes':'order'}
+TAXON_DETAILS = {}
+def lineage(taxon):
+    ids=taxon.get('ancestor_ids') or taxon.get('ancestry')
+    if isinstance(ids,str): ids=ids.split('/')
+    return {int(x) for x in (ids or []) if str(x).isdigit()}
+def complete_lineage(taxon):
+    tid=int(taxon['id'])
+    ids=lineage(taxon)
+    if not ids:
+        if tid not in TAXON_DETAILS:
+            results=api(f'/taxa/{tid}',{})['results']
+            if len(results)!=1 or int(results[0]['id'])!=tid:
+                raise ValueError(f'Identidade taxonômica não confirmada: {tid}')
+            TAXON_DETAILS[tid]=lineage(results[0])
+        ids=TAXON_DETAILS[tid]
+    return ids
+def resolve_taxon(name,label):
+    if name=='Serpentes':
+        r=api(f'/taxa/{SERPENTES_ID}',{})['results']
+        if len(r)!=1 or r[0].get('name')!='Serpentes' or r[0].get('rank')!='suborder':
+            raise ValueError('ID Serpentes não confirmado')
+        return SERPENTES_ID
+    root=ANIMALIA_ID if label=='N' else SERPENTES_ID
+    rank=RANKS.get(name,'genus')
+    result=api('/taxa',{'q':name,'rank':rank,'taxon_id':root,'is_active':'true','per_page':30})['results']
+    matches=[]
+    for t in result:
+        if t.get('name','').casefold()!=name.casefold() or t.get('rank')!=rank or t.get('is_active') is False: continue
+        ids=complete_lineage(t)
+        if root in ids and (label!='N' or SERPENTES_ID not in ids): matches.append(int(t['id']))
+    if len(set(matches))!=1:
+        raise ValueError(f'Táxon sem resolução taxonômica unívoca: {name}, {matches}')
+    return matches[0]
 def label_ok(label,taxon):
     name=taxon.get('name','')
     if taxon.get('rank')!='species' or len(name.split())!=2: return False
+    ids=lineage(taxon)
+    if not ids: return False
+    query_id=taxon.get('query_taxon_id')
+    if query_id is None or int(query_id) not in ids: return False
     actual=MEDICAL.get(name.split()[0])
-    return actual==label if label in {'B','C','E','L'} else actual is None
+    is_snake=SERPENTES_ID in ids
+    if label=='N': return ANIMALIA_ID in ids and not is_snake
+    if label=='O': return is_snake and actual is None
+    return is_snake and actual==label
 
 def collect_candidates(place):
     groups=defaultdict(dict)
     queries=[]
+    diagnostic=Counter()
+    resolved={}
     for label,taxa in TAXA.items():
         for taxon in taxa:
+            try:
+                taxon_id=resolve_taxon(taxon,label)
+            except ValueError as exc:
+                diagnostic[f'{label}|{taxon}|unresolved_taxon']+=1
+                print('Consulta bloqueada:',exc,flush=True);continue
+            resolved[taxon]=taxon_id
+            print('Táxon confirmado:',taxon,taxon_id,flush=True)
             # Reduce page size and restart this taxon if a response is too large.
             for page_size in API_PAGE_SIZES:
                 try:
                     for page in range(1,(OBS_PER_TAXON+page_size-1)//page_size+1):
-                        params={'taxon_name':taxon,'place_id':place,'quality_grade':'research','photo_license':'cc0,cc-by',
+                        params={'taxon_id':taxon_id,'place_id':place,'quality_grade':'research','photo_license':'cc0,cc-by',
                                 'rank':'species','per_page':page_size,'page':page,'order_by':'id','order':'desc'}
                         query={'class':label,'query':params}
                         queries.append(query)
@@ -166,8 +219,21 @@ def collect_candidates(place):
                         print(label,taxon,'página',page,'—',len(result['results']),'registros',flush=True)
                         for obs in result['results']:
                             oid=str(obs['id'])
-                            if oid not in BLOCK_OBS and obs.get('quality_grade')=='research' and label_ok(label,obs.get('taxon') or {}):
-                                groups[label][oid]=obs
+                            prefix=f'{label}|{taxon}|'
+                            diagnostic[prefix+'returned']+=1
+                            if oid in BLOCK_OBS:
+                                diagnostic[prefix+'holdout_blocked']+=1;continue
+                            if obs.get('quality_grade')!='research':
+                                diagnostic[prefix+'quality_grade']+=1;continue
+                            t=obs.get('taxon') or {}
+                            if not t.get('id') or t.get('rank')!='species':
+                                diagnostic[prefix+'missing_or_non_species_taxon']+=1;continue
+                            t['ancestor_ids']=sorted(complete_lineage(t))
+                            t['query_taxon_id']=taxon_id
+                            if not label_ok(label,t):
+                                diagnostic[prefix+'lineage_or_label_rejected']+=1;continue
+                            diagnostic[prefix+'eligible']+=1
+                            groups[label][oid]=obs
                         if len(result['results'])<page_size: break
                     break
                 except ResponseTooLarge as exc:
@@ -175,6 +241,8 @@ def collect_candidates(place):
                         raise RuntimeError(f'{taxon}: resposta ainda grande com {page_size} registros') from exc
                     print('Resposta grande; reduzindo paginação e retomando o táxon.',flush=True)
                     continue
+    (OUT/'taxonomia_diagnostico.json').write_text(json.dumps({'taxa_resolvidos':resolved,'contagens':dict(diagnostic)},indent=2),encoding='utf8')
+    print('Diagnóstico taxonômico:',dict(diagnostic),flush=True)
     (OUT/'consultas.json').write_text(json.dumps(queries,indent=2),encoding='utf8')
     # Shuffle determinístico do universo consultado; não é amostragem nacional representativa.
     result={}
@@ -183,11 +251,11 @@ def collect_candidates(place):
         population=list(groups[label].values());rng.shuffle(population)
         result[label]=population[:MAX_CANDIDATES//len(TARGETS)]
     # Cache reduz consultas se sessão for interrompida. Remover coordenadas e campos desnecessários.
-    result={label:[{'id':o['id'],'quality_grade':o['quality_grade'],'taxon':{k:o['taxon'].get(k) for k in ['id','name','rank']},
+    result={label:[{'id':o['id'],'quality_grade':o['quality_grade'],'taxon':{k:o['taxon'].get(k) for k in ['id','name','rank','ancestor_ids','query_taxon_id']},
                     'observed_on':o.get('observed_on'),'user':{'login':(o.get('user') or {}).get('login')},
                     'photos':[{k:p.get(k) for k in ['id','url','license_code','attribution']} for p in o.get('photos',[])]}
                    for o in items] for label,items in result.items()}
-    tmp=OUT/'candidatos_api_v021.tmp';tmp.write_text(json.dumps(result,ensure_ascii=False),encoding='utf8');tmp.replace(OUT/'candidatos_api_v021.json')
+    tmp=OUT/'candidatos_api_v030.tmp';tmp.write_text(json.dumps(result,ensure_ascii=False),encoding='utf8');tmp.replace(OUT/'candidatos_api_v030.json')
     return result
 
 def run(groups):
@@ -245,7 +313,7 @@ def run(groups):
                 folder.mkdir(parents=True,exist_ok=True)
                 filepath=folder/f'inat_{pid}.jpg'
                 row={'sample_id':f'inat:{pid}','file':str(filepath.relative_to(OUT)),
-                    'source':'iNaturalist Open Data','observation_id':oid,'photo_id':pid,'taxon_id':tax.get('id'),
+                    'source':'iNaturalist Open Data','observation_id':oid,'photo_id':pid,'taxon_id':tax.get('id'),'ancestor_ids':json.dumps(tax.get('ancestor_ids')),'query_taxon_id':tax.get('query_taxon_id'),
                     'scientific_name':name,'class':label,'model1':'non_snake' if label=='N' else 'snake',
                     'model2':label if label in {'B','C','E','L'} else 'out_of_scope',
                     'observer':(obs.get('user') or {}).get('login'),'date_observed':obs.get('observed_on'),'country':'Brazil',
@@ -262,7 +330,7 @@ def run(groups):
                 break # uma foto por observação, inclusive suspeitas
     print('Tentativas nesta execução:',attempts)
 
-cache=OUT/'candidatos_api_v021.json'
+cache=OUT/'candidatos_api_v030.json'
 try:
     if cache.exists(): groups=json.loads(cache.read_text(encoding='utf8'))
     else:
